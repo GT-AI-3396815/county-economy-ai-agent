@@ -1,0 +1,61 @@
+// ============ 上传资料 · 定制生成（OPC） ============
+export async function opcUploadGenerateAction(_prev: string, formData: FormData) {
+  const u = await requireRole(["admin", "region", "opc"]);
+  const d = db();
+  const agent = (S(formData.get("agent")) || "brand") as any;
+  const material = S(formData.get("material")) || "diagnosis";
+  const countyName = S(formData.get("county")) || "演示县";
+  const industry = S(formData.get("industry")) || "县域综合零售";
+  const merchant = S(formData.get("merchant")) || undefined;
+  const topic = S(formData.get("topic"));
+  const sid = N(formData.get("survey_id"));
+  const survey = sid ? (d.prepare("SELECT * FROM merchant_surveys WHERE id=?").get(sid) as any) : null;
+  const county = survey?.county_id ? (d.prepare("SELECT * FROM counties WHERE id=?").get(survey.county_id) as any) : (d.prepare("SELECT * FROM counties WHERE name LIKE ? LIMIT 1").get(`%${countyName}%`) as any);
+  const effMerchant = survey?.merchant || merchant;
+  const effIndustry = survey?.industry || industry;
+  let fname = "粘贴资料";
+  let materialText = "";
+  const imgNames: string[] = [];
+  const files: any[] = formData.getAll("file").filter((f: any) => f && typeof f === "object" && typeof f.arrayBuffer === "function" && f.size > 0);
+  if (files.reduce((a, f) => a + f.size, 0) > 50 * 1024 * 1024) return "❌ 文件总大小超过 50MB 上限";
+  const fsMod = await import("fs");
+  const pathMod = await import("path");
+  const upDir = pathMod.join(process.cwd(), "public", "uploads");
+  fsMod.mkdirSync(upDir, { recursive: true });
+  for (const f of files) {
+    fname = f.name || "上传文件";
+    const ext = String(fname.toLowerCase().split(".").pop() || "");
+    const safe = Date.now() + "-" + Math.random().toString(36).slice(2, 8) + "." + ext;
+    if (["jpg", "jpeg", "png"].includes(ext)) {
+      const out = pathMod.join(upDir, safe);
+      fsMod.writeFileSync(out, Buffer.from(await f.arrayBuffer()));
+      imgNames.push(fname);
+      d.prepare("INSERT INTO assets(scope,county_id,kind,title,content,opc_id) VALUES ('normal',?,?,?,?,?)").run(county?.id || null, "photo", "📷 图片素材：" + fname + (survey ? "（商家：" + survey.merchant + "）" : ""), "/uploads/" + safe, u.id);
+    } else if (ext === "docx") {
+      const mammoth = await import("mammoth");
+      const r = await mammoth.extractRawText({ buffer: Buffer.from(await f.arrayBuffer()) });
+      materialText += "\n" + r.value;
+    } else if (ext === "pdf") {
+      const pp: any = await import("pdf-parse");
+      const r = await (pp.default ? pp.default(Buffer.from(await f.arrayBuffer())) : pp(Buffer.from(await f.arrayBuffer())));
+      materialText += "\n" + r.text;
+    } else {
+      return "❌ 暂不支持 ." + ext + " 格式（支持 Word docx / PDF / jpg / png 图片）";
+    }
+  }
+  const pasted = S(formData.get("pasted"));
+  if (pasted) materialText += "\n" + pasted;
+  materialText = materialText.replace(/\u0000/g, "").trim().slice(0, 30000);
+  if (!materialText && imgNames.length === 0) return "❌ 请上传资料（Word/PDF/图片）或粘贴资料内容";
+  const specs = county?.specialties || "";
+  const extra = [topic, materialText ? "【商家资料摘录（生成时请充分引用其中事实/价格/卖点/渠道）】" + materialText : "", imgNames.length ? "【商家已上传实拍图片素材 " + imgNames.length + " 张：" + imgNames.join("、") + "——生成海报/视频/内容时可提示商家配合实拍图使用。】" : ""].filter(Boolean).join("\n");
+  const res = await generate({ agent, material, county: county?.name || countyName, province: county?.province || "演示省", specialties: specs, industry: effIndustry, keywords: "", pains: survey?.pains ? String(survey.pains).split("、") : ["获客成本高", "信任建立难", "复购率低"], merchant: effMerchant, extra });
+  if (materialText) d.prepare("INSERT INTO assets(scope,county_id,kind,title,content,opc_id) VALUES ('normal',?,?,?,?,?)").run(county?.id || null, "copy", "📎 商家资料：" + fname + (survey ? "（商家：" + survey.merchant + "）" : ""), materialText, u.id);
+  d.prepare("INSERT INTO assets(scope,county_id,kind,title,content,opc_id) VALUES ('normal',?,?,?,?,?)").run(county?.id || null, "copy", res.title + "（已参考：" + fname + "）", res.content, u.id);
+  if (survey) d.prepare("UPDATE merchant_surveys SET plan=plan || ? WHERE id=?").run("\n\n[资料补充：" + fname + (imgNames.length ? " +" + imgNames.length + "张图片" : "") + " → " + res.title + "]", survey.id);
+  audit(u, "上传资料生成", agent, fname + (imgNames.length ? "+" + imgNames.length + "图" : "") + " → " + res.title);
+  revalidatePath("/console/opc");
+  const head = "【" + agent + " · " + res.title + "】\n（已解析《" + fname + "》" + (imgNames.length ? "及 " + imgNames.length + " 张图片素材" : "") + "共 " + Math.max(materialText.length, 1) + " 字注入生成上下文；资料原文、图片与成果均已存入素材分库）\n\n" + res.content + "\n\n──────────\n【📎 资料要点摘录】\n" + (materialText ? materialText.split(/\r?\n/).filter((l: string) => l.trim()).slice(0, 8).join("\n") : "（本次为图片素材，已入库存档供视觉设计员工调用）");
+  return head;
+}
+

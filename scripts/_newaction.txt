@@ -1,0 +1,56 @@
+// ============ 上传资料 · 定制生成（OPC） ============
+export async function opcUploadGenerateAction(_prev: string, formData: FormData) {
+  const u = await requireRole(["admin", "region", "opc"]);
+  const d = db();
+  const agent = (S(formData.get("agent")) || "brand") as any;
+  const material = S(formData.get("material")) || "diagnosis";
+  const countyName = S(formData.get("county")) || "演示县";
+  const industry = S(formData.get("industry")) || "县域综合零售";
+  const merchant = S(formData.get("merchant")) || undefined;
+  const topic = S(formData.get("topic"));
+  const sid = N(formData.get("survey_id"));
+  const survey = sid ? (d.prepare("SELECT * FROM merchant_surveys WHERE id=?").get(sid) as any) : null;
+  let fname = "粘贴资料";
+  let materialText = "";
+  const file: any = formData.get("file");
+  if (file && typeof file === "object" && typeof file.arrayBuffer === "function" && file.size > 0) {
+    if (file.size > 50 * 1024 * 1024) return "❌ 文件超过 50MB 上限";
+    fname = file.name || "上传文件";
+    const ext = String(fname.toLowerCase().split(".").pop() || "");
+    const buf = Buffer.from(await file.arrayBuffer());
+    try {
+      if (ext === "docx") {
+        const mammoth = await import("mammoth");
+        const r = await mammoth.extractRawText({ buffer: buf });
+        materialText = r.value;
+      } else if (ext === "pdf") {
+        const pp = await import("pdf-parse");
+        const mod: any = pp.default ? pp.default : pp;
+        const r = await mod(buf);
+        materialText = r.text;
+      } else if (["txt", "md", "csv", "json"].includes(ext)) {
+        materialText = buf.toString("utf8");
+      } else {
+        return "❌ 暂不支持 ." + ext + " 格式（支持 Word docx / PDF / txt / md / csv / json）";
+      }
+    } catch (err: any) {
+      return "❌ 文件解析失败：" + String(err?.message || err).slice(0, 80);
+    }
+    materialText = materialText.replace(/\u0000/g, "").trim().slice(0, 30000);
+  }
+  const pasted = S(formData.get("pasted"));
+  if (!materialText && pasted) materialText = pasted.slice(0, 30000);
+  if (!materialText) return "❌ 请上传资料文件或粘贴资料内容";
+  const county = survey?.county_id ? (d.prepare("SELECT * FROM counties WHERE id=?").get(survey.county_id) as any) : (d.prepare("SELECT * FROM counties WHERE name LIKE ? LIMIT 1").get(`%${countyName}%`) as any);
+  const effMerchant = survey?.merchant || merchant;
+  const effIndustry = survey?.industry || industry;
+  const extra = [topic, "【商家资料全文摘录（文件：" + fname + "，生成时请充分引用其中事实/价格/卖点/渠道）】" + materialText].filter(Boolean).join("\n");
+  const res = await generate({ agent, material, county: county?.name || countyName, province: county?.province || "演示省", specialties: county?.specialties || "", industry: effIndustry, keywords: "", pains: survey?.pains ? String(survey.pains).split("、") : ["获客成本高", "信任建立难", "复购率低"], merchant: effMerchant, extra });
+  d.prepare("INSERT INTO assets(scope,county_id,kind,title,content,opc_id) VALUES ('normal',?,?,?,?,?)").run(county?.id || null, "copy", "📎 商家资料：" + fname + (survey ? "（商家：" + survey.merchant + "）" : ""), materialText, u.id);
+  d.prepare("INSERT INTO assets(scope,county_id,kind,title,content,opc_id) VALUES ('normal',?,?,?,?,?)").run(county?.id || null, "copy", res.title + "（已参考：" + fname + "）", res.content, u.id);
+  if (survey) d.prepare("UPDATE merchant_surveys SET plan=plan || ? WHERE id=?").run("\n\n[资料补充：" + fname + " → " + res.title + "]", survey.id);
+  audit(u, "上传资料生成", agent, fname + " → " + res.title);
+  revalidatePath("/console/opc");
+  return "【" + agent + " · " + res.title + "】\n（已解析《" + fname + "》共 " + materialText.length + " 字并注入生成上下文；资料原文与成果均已存入素材分库）\n\n" + res.content + "\n\n──────────\n【📎 资料要点摘录】\n" + materialText.split(/\r?\n/).filter((l: string) => l.trim()).slice(0, 8).join("\n");
+}
+
